@@ -7,6 +7,7 @@
 #include "feature_extract.h"  // from phase2/firmware/
 #include "model_metadata.h"   // from phase2/models/
 #include "inference_engine.h"
+#include "stage6_services.h"
 
 static constexpr int RADAR_RX = 16;
 static constexpr int RADAR_TX = 17;
@@ -43,6 +44,9 @@ static uint32_t previousReportCount = 0;
 static uint32_t lastPacketAt = 0;
 static uint8_t latestTargetCount = 0;
 static bool modelReady = false;
+static RadarLiveState liveState = {};
+static uint32_t frameIntervalStart = 0;
+static uint32_t frameIntervalCount = 0;
 
 static uint16_t u16le(const uint8_t *p) {
   return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -59,6 +63,7 @@ static void decodeAndStore(const uint8_t *bytes) {
   memset(history[historyHead], 0, sizeof(history[historyHead]));
   memset(historyMask[historyHead], 0, sizeof(historyMask[historyHead]));
   latestTargetCount = 0;
+  for (int i = 0; i < RADAR_MAX_TARGETS; ++i) liveState.targets[i].valid = false;
 
   for (int i = 0; i < RADAR_MAX_TARGETS; ++i) {
     const uint8_t *t = bytes + 4 + i * 8;
@@ -85,12 +90,21 @@ static void decodeAndStore(const uint8_t *bytes) {
     out.flags = 1;
     historyMask[historyHead][i] = 1;
     ++latestTargetCount;
+    liveState.targets[i].valid = true;
+    liveState.targets[i].slot = i + 1;
+    liveState.targets[i].x = xm;
+    liveState.targets[i].y = ym;
+    liveState.targets[i].speed = speed_cms / 100.f;
+    liveState.targets[i].distance = hypotf(xm, ym);
   }
 
   historyHead = (uint8_t)((historyHead + 1) % WINDOW_SIZE);
   if (framesStored < WINDOW_SIZE) ++framesStored;
   ++validPacketCount;
   lastPacketAt = millis();
+  liveState.lastFrameMs = lastPacketAt;
+  liveState.frameCount = validPacketCount;
+  ++frameIntervalCount;
 }
 
 static bool headerPrefixOk() {
@@ -114,6 +128,7 @@ static void consumeByte(uint8_t b) {
       return;
     }
     ++invalidPacketCount;
+    liveState.invalidCount = invalidPacketCount;
     --packetLen;
     memmove(packet, packet + 1, packetLen);
   }
@@ -128,10 +143,12 @@ static void printStage2Features() {
   previousReportCount = validPacketCount;
 
   if (framesStored < WINDOW_SIZE) {
+    liveState.inferenceReady = false;
     Serial.printf("Buffering: %u/%u frames\n", framesStored, WINDOW_SIZE);
     return;
   }
   if (millis() - lastPacketAt > 1500) {
+    liveState.inferenceReady = false;
     Serial.println("STALE: no recent radar frame. Skipping features.");
     return;
   }
@@ -147,6 +164,7 @@ static void printStage2Features() {
       activeObservations += masks[t][k] ? 1 : 0;
   }
   if (!activeObservations) {
+    liveState.inferenceReady = false;
     Serial.println("NO TARGET: window contains no occupied slots. Skipping model input.");
     return;
   }
@@ -174,6 +192,7 @@ static void printStage2Features() {
   Serial.println();
   static bool modelReadyWarningPrinted = false;
   if (!modelReady) {
+    liveState.inferenceReady = false;
     if (!modelReadyWarningPrinted) {
       Serial.println("TFLM model not initialized: check startup error; inference skipped.");
       modelReadyWarningPrinted = true;
@@ -184,9 +203,15 @@ static void printStage2Features() {
   int predictedClass = -1;
   uint32_t elapsedUs = 0;
   if (!inferencePredict(quantized, probs, &predictedClass, &elapsedUs)) {
+    liveState.inferenceReady = false;
     Serial.println("TFLM inference FAILED");
     return;
   }
+  liveState.inferenceReady = true;
+  liveState.sceneClass = predictedClass;
+  liveState.confidence = probs[predictedClass];
+  liveState.inferenceMs = elapsedUs / 1000.f;
+  for (int i = 0; i < NUM_CLASSES; ++i) liveState.scores[i] = probs[i];
   Serial.printf("TFLM SCENE prediction: %s | score=%.1f%% | runtime=%lu us\n",
                 CLASS_NAMES[predictedClass],
                 probs[predictedClass] * 100.f, (unsigned long)elapsedUs);
@@ -210,6 +235,7 @@ void setup() {
   // Discard buffered responses/old measurements from the mode switch.
   while (Serial1.available()) (void)Serial1.read();
   Serial.println("Waiting for live radar frames...");
+  servicesBegin();
 }
 
 void loop() {
@@ -218,6 +244,12 @@ void loop() {
     if (b >= 0) consumeByte((uint8_t)b);
   }
   static unsigned long lastReport = 0;
+  if (millis() - frameIntervalStart >= 1000) {
+    liveState.fps = frameIntervalCount * 1000.f / (millis() - frameIntervalStart);
+    frameIntervalCount = 0;
+    frameIntervalStart = millis();
+  }
+  servicesLoop(liveState);
   if (millis() - lastReport >= REPORT_MS) {
     lastReport = millis();
     printStage2Features();
