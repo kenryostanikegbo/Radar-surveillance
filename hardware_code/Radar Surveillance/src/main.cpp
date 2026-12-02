@@ -1,300 +1,225 @@
-
+// Stage 2: RD-03D native UART -> 16-frame window -> 72 features -> INT8 vector
+// Arduino on ESP32-S3 / PlatformIO. Stage 3 runs real TFLite Micro inference.
 #include <Arduino.h>
 #include <math.h>
 #include <string.h>
+#include "radar_protocol.h"   // from phase2/firmware/
+#include "feature_extract.h"  // from phase2/firmware/
+#include "model_metadata.h"   // from phase2/models/
+#include "inference_engine.h"
 
-// RD-03D UART connections
-#define RADAR_RX 16
-#define RADAR_TX 17
-#define RADAR_BAUD 256000
+static constexpr int RADAR_RX = 16;
+static constexpr int RADAR_TX = 17;
+static constexpr uint32_t RADAR_BAUD = 256000;
+static constexpr size_t NATIVE_FRAME_SIZE = 30;
+static constexpr unsigned long REPORT_MS = 1000;
 
-#define FRAME_SIZE 30
-#define MAX_TARGETS 3
-#define DISPLAY_INTERVAL 500
-
-const uint8_t HEADER[4] = {
-    0xAA, 0xFF, 0x03, 0x00
+// RD-03D multi-target tracking command (send to sensor over UART1).
+// This is a mode request, not proof that the sensor accepted the command.
+static const uint8_t MULTI_TARGET_CMD[] = {
+  0xFD, 0xFC, 0xFB, 0xFA,
+  0x02, 0x00,
+  0x90, 0x00,
+  0x04, 0x03, 0x02, 0x01
 };
 
-uint8_t frameBuffer[FRAME_SIZE];
-size_t bufferCount = 0;
-
-unsigned long lastDisplay = 0;
-unsigned long lastFrameTime = 0;
-
-uint32_t validFrames = 0;
-uint32_t invalidFrames = 0;
-
-struct RadarTarget {
-    bool detected;
-    int16_t x_mm;
-    int16_t y_mm;
-    int16_t speed_cms;
-    uint16_t resolution_mm;
-    float distance_m;
-    float angle_deg;
-};
-
-RadarTarget targets[MAX_TARGETS];
-
-// Read a 16-bit little-endian value
-uint16_t readU16(const uint8_t *p) {
-    return (uint16_t)p[0] |
-           ((uint16_t)p[1] << 8);
+static void enableMultiTargetMode() {
+  const size_t sent = Serial1.write(MULTI_TARGET_CMD, sizeof(MULTI_TARGET_CMD));
+  Serial1.flush(); // Wait for queued TX bytes to be sent.
+  Serial.printf("Multi-target mode command: %u/%u bytes transmitted\n",
+                (unsigned)sent, (unsigned)sizeof(MULTI_TARGET_CMD));
+  Serial.println("Verify mode by observing two or three occupied slots.");
 }
 
+static uint8_t packet[NATIVE_FRAME_SIZE];
+static size_t packetLen = 0;
+static radar_target_t history[WINDOW_SIZE][RADAR_MAX_TARGETS] = {};
+static uint8_t historyMask[WINDOW_SIZE][RADAR_MAX_TARGETS] = {};
+static uint8_t historyHead = 0; // next write position
+static uint8_t framesStored = 0;
+static uint32_t validPacketCount = 0;
+static uint32_t invalidPacketCount = 0;
+static uint32_t previousReportCount = 0;
+static uint32_t lastPacketAt = 0;
+static uint8_t latestTargetCount = 0;
+static bool modelReady = false;
 
-const uint8_t MULTI_TARGET_CMD[12] = {
-    0xFD, 0xFC, 0xFB, 0xFA,
-    0x02, 0x00,
-    0x90, 0x00,
-    0x04, 0x03, 0x02, 0x01
-};
-
-void enableMultiTargetMode() {
-    Serial1.write(MULTI_TARGET_CMD,
-                  sizeof(MULTI_TARGET_CMD));
-
-    Serial1.flush();
-
-    Serial.println(
-        "Multi-target mode command sent"
-    );
+static uint16_t u16le(const uint8_t *p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-
-// RD-03D sign encoding:
-// Bit 15 set: positive
-// Bit 15 clear: negative
-int16_t decodeSigned(uint16_t raw) {
-    int16_t magnitude = raw & 0x7FFF;
-
-    return (raw & 0x8000)
-        ? magnitude
-        : -magnitude;
+// RD-03D sign/magnitude convention (bit 15 set = positive).
+static int16_t decodeRadarSigned(uint16_t v) {
+  const int16_t magnitude = (int16_t)(v & 0x7FFFu);
+  return (v & 0x8000u) ? magnitude : (int16_t)-magnitude;
 }
 
-// Decode one complete 30-byte radar frame
-void decodeFrame(const uint8_t *frame) {
+static void decodeAndStore(const uint8_t *bytes) {
+  // Clear the slot so absent targets are explicitly padded.
+  memset(history[historyHead], 0, sizeof(history[historyHead]));
+  memset(historyMask[historyHead], 0, sizeof(historyMask[historyHead]));
+  latestTargetCount = 0;
 
-    for (int i = 0; i < MAX_TARGETS; i++) {
-
-        int offset = 4 + (i * 8);
-        const uint8_t *p = frame + offset;
-
-        // Empty target slot = 8 zero bytes
-        bool empty = true;
-
-        for (int j = 0; j < 8; j++) {
-            if (p[j] != 0) {
-                empty = false;
-                break;
-            }
-        }
-
-        RadarTarget &t = targets[i];
-
-        t.detected = !empty;
-
-        if (empty) {
-            t.x_mm = 0;
-            t.y_mm = 0;
-            t.speed_cms = 0;
-            t.resolution_mm = 0;
-            t.distance_m = 0;
-            t.angle_deg = 0;
-            continue;
-        }
-
-        uint16_t rawX = readU16(p);
-        uint16_t rawY = readU16(p + 2);
-        uint16_t rawSpeed = readU16(p + 4);
-
-        t.x_mm = decodeSigned(rawX);
-        t.y_mm = decodeSigned(rawY);
-        t.speed_cms = decodeSigned(rawSpeed);
-        t.resolution_mm = readU16(p + 6);
-
-        // Convert coordinates to meters
-        float x = t.x_mm / 1000.0f;
-        float y = t.y_mm / 1000.0f;
-
-        t.distance_m = sqrtf(x*x + y*y);
-
-        // Angle relative to radar forward axis
-        t.angle_deg =
-            atan2f(x, y) * 180.0f / PI;
+  for (int i = 0; i < RADAR_MAX_TARGETS; ++i) {
+    const uint8_t *t = bytes + 4 + i * 8;
+    bool empty = true;
+    for (int k = 0; k < 8; ++k) {
+      if (t[k] != 0) { empty = false; break; }
     }
+    if (empty) continue;
 
-    validFrames++;
-    lastFrameTime = millis();
+    const int16_t x_mm = decodeRadarSigned(u16le(t));
+    const int16_t y_mm = decodeRadarSigned(u16le(t + 2));
+    const int16_t speed_cms = decodeRadarSigned(u16le(t + 4));
+    const float xm = (float)x_mm / 1000.0f;
+    const float ym = (float)y_mm / 1000.0f;
+
+    // The existing C feature extractor expects x_cm and y_cm as int16_t.
+    // Rounding to centimeters loses <5 mm precision; use the same policy
+    // when comparing with a Python reference built from this input.
+    radar_target_t &out = history[historyHead][i];
+    out.x_cm = (int16_t)lroundf((float)x_mm / 10.0f);
+    out.y_cm = (int16_t)lroundf((float)y_mm / 10.0f);
+    out.speed_cm_s = speed_cms;
+    out.range_cm = (uint16_t)lroundf(hypotf(xm, ym) * 100.0f);
+    out.flags = 1;
+    historyMask[historyHead][i] = 1;
+    ++latestTargetCount;
+  }
+
+  historyHead = (uint8_t)((historyHead + 1) % WINDOW_SIZE);
+  if (framesStored < WINDOW_SIZE) ++framesStored;
+  ++validPacketCount;
+  lastPacketAt = millis();
 }
 
-// Synchronize with incoming radar frames
-void processRadarByte(uint8_t b) {
-
-    // Append byte
-    frameBuffer[bufferCount++] = b;
-
-    // Search for a complete frame
-    while (bufferCount > 0) {
-
-        // Validate the header progressively
-        size_t headerBytes =
-            bufferCount < 4 ? bufferCount : 4;
-
-        if (memcmp(frameBuffer,
-                   HEADER,
-                   headerBytes) != 0) {
-
-            memmove(frameBuffer,
-                    frameBuffer + 1,
-                    --bufferCount);
-            continue;
-        }
-
-        // Wait until 30 bytes are available
-        if (bufferCount < FRAME_SIZE) {
-            return;
-        }
-
-        // Check footer
-        if (frameBuffer[28] == 0x55 &&
-            frameBuffer[29] == 0xCC) {
-
-            decodeFrame(frameBuffer);
-            bufferCount = 0;
-            return;
-        }
-
-        // Invalid frame: shift one byte
-        invalidFrames++;
-
-        memmove(frameBuffer,
-                frameBuffer + 1,
-                --bufferCount);
-    }
+static bool headerPrefixOk() {
+  static const uint8_t header[4] = {0xAA, 0xFF, 0x03, 0x00};
+  const size_t n = packetLen < 4 ? packetLen : 4;
+  return memcmp(packet, header, n) == 0;
 }
 
-void printTargets() {
-
-    Serial.println();
-    Serial.println("========== RD-03D RADAR ==========");
-
-    Serial.printf("Valid frames: %lu\n",
-                  (unsigned long)validFrames);
-
-    Serial.printf("Invalid frames: %lu\n",
-                  (unsigned long)invalidFrames);
-
-    // Never display stale detections
-    if (validFrames == 0 ||
-        millis() - lastFrameTime > 1000) {
-
-        Serial.println("Waiting for valid radar frames...");
-        Serial.println("==================================");
-        return;
+static void consumeByte(uint8_t b) {
+  packet[packetLen++] = b;
+  while (packetLen > 0) {
+    if (!headerPrefixOk()) {
+      --packetLen;
+      memmove(packet, packet + 1, packetLen);
+      continue;
     }
-
-    int targetCount = 0;
-
-    for (int i = 0; i < MAX_TARGETS; i++) {
-        if (targets[i].detected) {
-            targetCount++;
-        }
+    if (packetLen < NATIVE_FRAME_SIZE) return;
+    if (packet[28] == 0x55 && packet[29] == 0xCC) {
+      decodeAndStore(packet);
+      packetLen = 0;
+      return;
     }
+    ++invalidPacketCount;
+    --packetLen;
+    memmove(packet, packet + 1, packetLen);
+  }
+}
 
-    Serial.printf("Targets detected: %d\n",
-                  targetCount);
+static void printStage2Features() {
+  Serial.printf("\nFrames: %lu | New: %lu | Bad: %lu | Targets in latest: %u\n",
+    (unsigned long)validPacketCount,
+    (unsigned long)(validPacketCount - previousReportCount),
+    (unsigned long)invalidPacketCount,
+    (unsigned)latestTargetCount);
+  previousReportCount = validPacketCount;
 
-    if (targetCount == 0) {
-        Serial.println("No targets detected.");
+  if (framesStored < WINDOW_SIZE) {
+    Serial.printf("Buffering: %u/%u frames\n", framesStored, WINDOW_SIZE);
+    return;
+  }
+  if (millis() - lastPacketAt > 1500) {
+    Serial.println("STALE: no recent radar frame. Skipping features.");
+    return;
+  }
+  // Convert circular buffer into a chronological window, oldest first.
+  static radar_target_t ordered[WINDOW_SIZE][RADAR_MAX_TARGETS];
+  static uint8_t masks[WINDOW_SIZE][RADAR_MAX_TARGETS];
+  uint32_t activeObservations = 0;
+  for (int t = 0; t < WINDOW_SIZE; ++t) {
+    const int src = (historyHead + t) % WINDOW_SIZE;
+    memcpy(ordered[t], history[src], sizeof(ordered[t]));
+    memcpy(masks[t], historyMask[src], sizeof(masks[t]));
+    for (int k = 0; k < RADAR_MAX_TARGETS; ++k)
+      activeObservations += masks[t][k] ? 1 : 0;
+  }
+  if (!activeObservations) {
+    Serial.println("NO TARGET: window contains no occupied slots. Skipping model input.");
+    return;
+  }
+
+  float features[FEATURE_DIM];
+  int8_t quantized[FEATURE_DIM];
+  const int count = feature_extract_window(ordered, masks, features);
+  if (count != FEATURE_DIM) {
+    Serial.printf("Feature extraction failed: %d (expected %d)\n", count, FEATURE_DIM);
+    return;
+  }
+  // Extractor returns RAW features. Normalize exactly once, then quantize.
+  feature_normalize(features);
+  feature_quantize(features, quantized, FEATURE_DIM);
+
+  Serial.printf("Stage 2 OK: %d normalized features -> %d INT8 values\n",
+                count, FEATURE_DIM);
+  Serial.printf("Observed target slots across window: %lu / %u\n",
+    (unsigned long)activeObservations, WINDOW_SIZE * RADAR_MAX_TARGETS);
+  Serial.print("Normalized first 8: ");
+  for (int i = 0; i < 8; ++i) Serial.printf("%.3f ", features[i]);
+  Serial.println();
+  Serial.print("Quantized first 8:  ");
+  for (int i = 0; i < 8; ++i) Serial.printf("%d ", (int)quantized[i]);
+  Serial.println();
+  static bool modelReadyWarningPrinted = false;
+  if (!modelReady) {
+    if (!modelReadyWarningPrinted) {
+      Serial.println("TFLM model not initialized: check startup error; inference skipped.");
+      modelReadyWarningPrinted = true;
     }
-
-    for (int i = 0; i < MAX_TARGETS; i++) {
-
-        RadarTarget &t = targets[i];
-
-        if (!t.detected) {
-            continue;
-        }
-
-        Serial.printf("\nTarget slot %d:\n", i + 1);
-
-        Serial.printf("  X Position : %.2f m\n",
-                      t.x_mm / 1000.0f);
-
-        Serial.printf("  Y Position : %.2f m\n",
-                      t.y_mm / 1000.0f);
-
-        Serial.printf("  Distance   : %.2f m\n",
-                      t.distance_m);
-
-        Serial.printf("  Speed      : %.2f m/s\n",
-                      t.speed_cms / 100.0f);
-
-        Serial.printf("  Angle      : %.1f deg\n",
-                      t.angle_deg);
-
-        Serial.printf("  Resolution : %u mm\n",
-                      t.resolution_mm);
-
-        if (t.speed_cms < 0) {
-            Serial.println("  Motion     : Approaching");
-        }
-        else if (t.speed_cms > 0) {
-            Serial.println("  Motion     : Moving away");
-        }
-        else {
-            Serial.println("  Motion     : No radial motion");
-        }
-    }
-
-    Serial.println("==================================");
+    return;
+  }
+  float probs[NUM_CLASSES] = {};
+  int predictedClass = -1;
+  uint32_t elapsedUs = 0;
+  if (!inferencePredict(quantized, probs, &predictedClass, &elapsedUs)) {
+    Serial.println("TFLM inference FAILED");
+    return;
+  }
+  Serial.printf("TFLM SCENE prediction: %s | score=%.1f%% | runtime=%lu us\n",
+                CLASS_NAMES[predictedClass],
+                probs[predictedClass] * 100.f, (unsigned long)elapsedUs);
+  Serial.printf("Scores: human=%.3f vehicle=%.3f unknown=%.3f\n",
+                probs[0], probs[1], probs[2]);
+  Serial.println("Note: one scene label per 16-frame window; not per-target classification.");
 }
 
 void setup() {
-
-    Serial.begin(115200);
-    delay(2000);
-
-    Serial1.setRxBufferSize(2048);
-
-    Serial1.begin(
-        RADAR_BAUD,
-        SERIAL_8N1,
-        RADAR_RX,
-        RADAR_TX
-    );
-
-    // Allow radar initialization to settle
-    delay(500);
-
-    // Request multi-target detection
-    enableMultiTargetMode();
-
-    delay(200);
-
-    Serial.println("RD-03D Multi-Target Decoder");
-    Serial.println("ESP32-S3 radar initialization complete");
-    Serial.println("UART: GPIO16 RX / GPIO17 TX");
-    Serial.println("Radar baud rate: 256000");
+  Serial.begin(115200); // COM8 with native USB CDC settings
+  delay(1500);
+  Serial1.setRxBufferSize(2048);
+  Serial1.begin(RADAR_BAUD, SERIAL_8N1, RADAR_RX, RADAR_TX);
+  Serial.println("RD-03D Stage 3: live radar + 72 features + TFLite Micro");
+  modelReady = inferenceBegin();
+  Serial.printf("TFLite Micro initialization: %s\n", modelReady ? "OK" : "FAILED");
+  Serial.println("Radar UART1 GPIO16 RX / GPIO17 TX at 256000 baud");
+  delay(500); // Allow the independently powered radar to finish startup.
+  enableMultiTargetMode();
+  delay(200); // Allow mode switching before capturing inference windows.
+  // Discard buffered responses/old measurements from the mode switch.
+  while (Serial1.available()) (void)Serial1.read();
+  Serial.println("Waiting for live radar frames...");
 }
 
 void loop() {
-
-    // Read real radar data
-    while (Serial1.available() > 0) {
-        int b = Serial1.read();
-
-        if (b >= 0) {
-            processRadarByte((uint8_t)b);
-        }
-    }
-
-    // Print at a controlled rate
-    if (millis() - lastDisplay >= DISPLAY_INTERVAL) {
-        lastDisplay = millis();
-        printTargets();
-    }
+  while (Serial1.available()) {
+    const int b = Serial1.read();
+    if (b >= 0) consumeByte((uint8_t)b);
+  }
+  static unsigned long lastReport = 0;
+  if (millis() - lastReport >= REPORT_MS) {
+    lastReport = millis();
+    printStage2Features();
+  }
 }
