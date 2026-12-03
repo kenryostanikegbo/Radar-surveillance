@@ -2,7 +2,7 @@
  * tracks on a top-down canvas plot. Track colors follow the model
  * classes: green=human, blue=vehicle, gray=unknown.
  */
-const CLASS_COLOR = { human: "#4caf50", vehicle: "#2196f3", unknown: "#888" };
+const CLASS_COLOR = { human: "#4caf50", vehicle: "#2196f3", unknown: "#888", pending: "#555" };
 const RANGE_RINGS = [1, 2, 4, 8, 16, 32, 64];  /* metres */
 /* 800 px canvas / 100 m radius = 4 px per metre. */
 const SCALE = 4;
@@ -96,7 +96,7 @@ function drawList() {
     li.innerHTML = `
       <div class="id">Track #${t.id} <span class="conf">${(t.confidence * 100).toFixed(1)}%</span></div>
       <div>${t.class} &middot; (${t.x.toFixed(2)}, ${t.y.toFixed(2)}) m</div>
-      <div>v=${t.speed.toFixed(2)} m/s &middot; age=${t.age_s.toFixed(1)} s &middot; hits=${t.hits ?? "—"}</div>
+      <div>v=${t.speed.toFixed(2)} m/s</div>
     `;
     ul.appendChild(li);
   }

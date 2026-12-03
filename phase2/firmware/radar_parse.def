@@ -6,8 +6,14 @@ radar_frame_size
 feature_extract_window
 feature_normalize
 feature_quantize
+feature_extract_target
+feature_normalize_v2
+feature_quantize_v2
 tracker_init
 tracker_step
+tracker_get_track_info
+tracker_export_history
+tracker_set_class
 int_softmax
 dashboard_state_json
 dashboard_health_json

@@ -159,6 +159,11 @@ Target struct (16 bytes): `range_cm`, `speed_cm_s`, `angle_cdeg`,
 
 ## Model
 
+Two versions are kept side by side (v1 is preserved as a rollback
+path; nothing was deleted):
+
+**v1 — scene model** (one class per 16-frame window):
+
 - **Architecture**: 72 → 32 (ReLU) → 16 (ReLU) → 3 (softmax).
 - **Quantization**: INT8, input scale 0.074184, input ZP -13;
   output scale 0.003906, output ZP -128.
@@ -167,6 +172,28 @@ Target struct (16 bytes): `range_cm`, `speed_cm_s`, `angle_cdeg`,
 - **Size**: 6.6 KB (6792 bytes) in `models/model_int8.tflite`.
 - **Feature vector**: 17 per-target stats × 3 targets + 21 global
   stats = 72 floats. Direct port of `scripts/compute_features.py`.
+- **Limit**: one label for the whole scene — a human and a vehicle
+  in the same window get the same class.
+
+**v2 — per-target model** (one class per TRACK, deployed): classifies
+each tracked object independently from its own 16-frame history, so
+mixed scenes get per-object labels.
+
+- **Architecture**: 17 → 32 (ReLU) → 16 (ReLU) → 3 (softmax),
+  ~1.1k params.
+- **Quantization**: INT8, input scale 0.045540, input ZP 20; 4.9 KB
+  in `models/model_v2_int8.tflite` (v2 artifacts use the `_v2`
+  suffix / `V2_` macro prefix throughout).
+- **Accuracy**: 99.6% float and INT8 on segment-level training data;
+  end-to-end loopback through the C parser/tracker: 99.4%
+  subject-track accuracy (human 100%, vehicle 99.6%, unknown 97.6%).
+- **Feature vector**: the same 17 per-target stats computed on ONE
+  object's history (`scripts/target_features.py` /
+  `feature_extract_target` in C). Training samples are continuous
+  trajectory segments (`scripts/extract_target_samples.py`), matching
+  what the tracker produces live; the raw recording's mid-window slot
+  swaps fragment 93% of vehicle windows and must not be trained on
+  as composites.
 
 See [RUN_LOG.md](phase2/RUN_LOG.md) and
 [CALIBRATION_REPORT.md](phase2/CALIBRATION_REPORT.md) for the

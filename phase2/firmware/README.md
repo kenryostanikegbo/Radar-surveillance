@@ -40,9 +40,15 @@ firmware/
   radar_protocol.h       Wire format structs, CRC
   parse_frame.c          CRC + magic validation; bit-exact with Python
   radar_uart.{h,c}       UART2 driver (DMA + ring buffer)
-  feature_extract.{h,c}  16-frame window -> 72-dim features
-  tracker.{h,c}          alpha-beta tracker (no matrix inversion)
-  inference.{h,c}        TFLite Micro wrapper (calls int_softmax)
+  feature_extract.{h,c}  v1: 16-frame window -> 72-dim scene features
+                         v2: per-track history -> 17-dim target features
+                         (feature_extract_target / *_normalize_v2 /
+                         *_quantize_v2 using model_v2_metadata.h)
+  tracker.{h,c}          alpha-beta tracker (no matrix inversion);
+                         v2: per-track 16-frame history ring
+                         (tracker_export_history) + tracker_set_class
+  inference.{h,c}        TFLite Micro wrapper (calls int_softmax);
+                         runs model_v2_int8.tflite per track
   dashboard_http.{h,c}   JSON serializers for /api/state
   main.c                 App entry; 4 FreeRTOS tasks
   main/dashboard/
@@ -97,22 +103,31 @@ cmd /c scripts\build_firmware.bat
 # 2. Protocol round-trip self-test
 python scripts/protocol_encode.py --self-test
 
-# 3. Feature parity: C vs Python on 50 random windows
-python tests/cross_check_features.py
+# 3. Feature parity: C vs Python
+python tests/cross_check_features.py        # v1 scene features (72-dim)
+python tests/cross_check_target_features.py # v2 per-target features (17-dim)
 
-# 4. End-to-end loopback: simulator -> C parser -> C features ->
-#    real MLP inference -> Python tracker -> /api/state JSON.
+# 4. Mixed-scene acceptance: a human AND a vehicle in one scene must
+#    be classified independently (the v2 per-target capability).
+python tests/test_mixed_scene.py
+
+# 5. End-to-end loopback: simulator -> C parser -> C tracker ->
+#    per-track v2 features -> INT8 inference -> class per track.
 #    Shuffle so all 3 classes get exercised.
-python tests/loopback_test.py --frames 8000 --data data/combined_windows.npz --shuffle
+python tests/loopback_test.py --frames 16000 --data data/combined_windows.npz --shuffle
+
+# 6. Live dashboard (same pipeline, served at 127.0.0.1:8080)
+python tests/dashboard_server.py --frames 0 --shuffle
 ```
 
 Pass criteria:
 
 - `protocol_encode.py --self-test` exits 0
-- `cross_check_features.py` reports 50/50 trials passed
-- `loopback_test.py` reports 0 parse / feature failures and a
-  classification accuracy matching the offline calibration (≥99% on
-  the combined windows). `PASS: loopback pipeline end-to-end successful`.
+- `cross_check_features.py` / `cross_check_target_features.py` report
+  50/50 trials passed
+- `test_mixed_scene.py` reports PASS (both objects correct)
+- `loopback_test.py` reports 0 parse failures and subject-track
+  accuracy >=99% (`PASS: v2 per-target loopback pipeline successful`).
 
 ## When the radar arrives
 

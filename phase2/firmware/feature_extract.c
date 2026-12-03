@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "feature_extract.h"
-#include "model_metadata.h"   /* FEATURE_MEAN, FEATURE_STD, INPUT_SCALE, INPUT_ZP */
+#include "tracker.h"              /* TRACKER_HIST for the v2 history export */
+#include "model_metadata.h"        /* v1 scene model: FEATURE_MEAN/STD, INPUT_SCALE/ZP */
+#include "model_v2_metadata.h"     /* v2 per-target model: V2_* macros */
 
 #define MAX_FEATS  (3 * FEATS_PER_TARGET + GLOBAL_FEATS)
 /* MAX_FEATS == FEATURE_DIM == 72 by construction; see model_metadata.h. */
@@ -389,6 +391,150 @@ int feature_extract_window(const radar_target_t (*window)[RADAR_MAX_TARGETS],
     } else out[idx++] = 0.0f;
 
     return idx;
+}
+
+/* ---- v2 per-target features: ONE object's trajectory -> 17 dims ----
+   Exact C port of scripts/target_features.py:series_to_target_features.
+   Feature order (must match the Python reference):
+     1 d_mean   2 v_mean   3 x_mean   4 y_mean
+     5 d_std    6 v_std    7 x_std    8 y_std
+     9 slope_d 10 slope_v
+    11 max_abs_v         12 persistence
+    13 sign_changes      14 smoothness
+    15 extent_x          16 extent_y
+    17 dist_to_origin                                          */
+int feature_extract_target(const float *x, const float *y, const float *v,
+                           const uint8_t *mask, int n_slots, float *out)
+{
+    /* Compact the present frames into dense arrays; recompute d from
+       x, y exactly like the firmware parse path (d_m = |(x,y)|). */
+    float d[TRACKER_HIST], xs[TRACKER_HIST], ys[TRACKER_HIST], vs[TRACKER_HIST];
+    int n = 0;
+    for (int t = 0; t < n_slots; t++) {
+        if (mask && !mask[t]) continue;
+        xs[n] = x[t];
+        ys[n] = y[t];
+        vs[n] = v[t];
+        d[n] = sqrtf(x[t] * x[t] + y[t] * y[t]);
+        n++;
+    }
+
+    if (n < 1) {
+        for (int f = 0; f < V2_FEATURE_DIM; f++) out[f] = 0.0f;
+        return V2_FEATURE_DIM;
+    }
+
+    float d_mean = arr_mean(d, n);
+    float v_mean = arr_mean(vs, n);
+    float x_mean = arr_mean(xs, n);
+    float y_mean = arr_mean(ys, n);
+    float d_std  = arr_std(d, n, d_mean);
+    float v_std  = arr_std(vs, n, v_mean);
+    float x_std  = arr_std(xs, n, x_mean);
+    float y_std  = arr_std(ys, n, y_mean);
+
+    int idx = 0;
+
+    /* 1-4: means */
+    out[idx++] = d_mean;
+    out[idx++] = v_mean;
+    out[idx++] = x_mean;
+    out[idx++] = y_mean;
+
+    /* 5-8: stds (0 when only one sample) */
+    if (n > 1) {
+        out[idx++] = d_std;
+        out[idx++] = v_std;
+        out[idx++] = x_std;
+        out[idx++] = y_std;
+    } else {
+        for (int f = 0; f < 4; f++) out[idx++] = 0.0f;
+    }
+
+    /* 9-10: slope of d, v over the compacted index (matches numpy's
+       polyfit(t_idx, values, 1)[0] with t_idx = 0..n-1). */
+    if (n > 1) {
+        float t_mean = (float)(n - 1) / 2.0f;
+        float num_d = 0.0f, num_v = 0.0f, den = 0.0f;
+        for (int i = 0; i < n; i++) {
+            float dt = (float)i - t_mean;
+            den += dt * dt;
+            num_d += dt * (d[i] - d_mean);
+            num_v += dt * (vs[i] - v_mean);
+        }
+        out[idx++] = (den > 0.0f) ? (num_d / den) : 0.0f;
+        out[idx++] = (den > 0.0f) ? (num_v / den) : 0.0f;
+    } else {
+        out[idx++] = 0.0f;
+        out[idx++] = 0.0f;
+    }
+
+    /* 11: max abs speed */
+    float max_abs_v = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float av = vs[i] < 0 ? -vs[i] : vs[i];
+        if (av > max_abs_v) max_abs_v = av;
+    }
+    out[idx++] = max_abs_v;
+
+    /* 12: persistence ratio (present frames / window length) */
+    out[idx++] = (float)n / (float)n_slots;
+
+    /* 13: speed sign-change rate */
+    if (n > 1) {
+        int changes = 0;
+        for (int i = 1; i < n; i++) {
+            float s1 = vs[i-1] < 0 ? -1.0f : (vs[i-1] > 0 ? 1.0f : 0.0f);
+            float s2 = vs[i]   < 0 ? -1.0f : (vs[i]   > 0 ? 1.0f : 0.0f);
+            if (s1 != s2) changes++;
+        }
+        out[idx++] = (float)changes / (float)(n - 1);
+    } else {
+        out[idx++] = 0.0f;
+    }
+
+    /* 14: trajectory smoothness -- mean squared speed delta */
+    if (n > 2) {
+        float s = 0.0f;
+        for (int i = 1; i < n; i++) {
+            float dv = vs[i] - vs[i-1];
+            s += dv * dv;
+        }
+        out[idx++] = s / (float)(n - 1);
+    } else {
+        out[idx++] = 0.0f;
+    }
+
+    /* 15-16: spatial extent in x, y */
+    if (n > 1) {
+        out[idx++] = arr_max(xs, n) - arr_min(xs, n);
+        out[idx++] = arr_max(ys, n) - arr_min(ys, n);
+    } else {
+        out[idx++] = 0.0f;
+        out[idx++] = 0.0f;
+    }
+
+    /* 17: mean distance to origin */
+    out[idx++] = sqrtf(x_mean * x_mean + y_mean * y_mean);
+
+    return idx;
+}
+
+void feature_normalize_v2(float *x)
+{
+    for (int i = 0; i < V2_FEATURE_DIM; i++) {
+        x[i] = (x[i] - V2_FEATURE_MEAN[i]) / V2_FEATURE_STD[i];
+    }
+}
+
+void feature_quantize_v2(const float *in, int8_t *out, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        float q = in[i] / V2_INPUT_SCALE + V2_INPUT_ZP;
+        if (q < -128.0f) q = -128.0f;
+        if (q >  127.0f) q =  127.0f;
+        out[i] = (int8_t)q;
+    }
 }
 
 void feature_normalize(float *x)

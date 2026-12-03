@@ -67,6 +67,12 @@ Thumbs.db
 *~
 
 # ============================================================
+# Claude / Playwright UI-verification scratch
+# ============================================================
+.playwright-mcp/
+.claude/
+
+# ============================================================
 # Logs and local scratch
 # ============================================================
 *.log
@@ -81,3 +87,50 @@ nul
 !phase2/models/model_int8.tflite
 !phase2/models/model_metadata.h
 !phase2/models/model_data.cc
+!phase2/models/norm_params_v2.npz
+
+
+
+# Python virtual environments and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Node dependencies
+node_modules/
+
+# ESP-IDF generated files
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary transfer archives
+*.zip
+*.tar.gz
+
+# Redundant nested project copy
+/phase2/phase2mini/
+
+# Large training data (store externally)
+/phase2/data/
+
+# Temporary output and secrets
+*.log
+.env
+.env.*
+!.env.example
+secrets/
+credentials.json
+
+capstone/

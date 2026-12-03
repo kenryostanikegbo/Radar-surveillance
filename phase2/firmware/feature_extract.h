@@ -40,6 +40,30 @@ int feature_extract_window(const radar_target_t (*window)[RADAR_MAX_TARGETS],
                            const uint8_t (*valid_mask)[RADAR_MAX_TARGETS],
                            float *out);
 
+/* ---- v2 per-target model (17 features, one object at a time) ----
+   These use the V2_* macros from model_v2_metadata.h and coexist with
+   the v1 scene-model functions above. */
+
+/* Compute the 17 per-target features for ONE object's trajectory.
+   x, y, v  : TRACKER_HIST-length chronological arrays (slot 0 = oldest
+              frame) as exported by tracker_export_history().
+   mask     : per-frame-slot presence mask (1 = detected that frame).
+   n_slots  : length of the arrays (TRACKER_HIST = 16).
+   out      : output buffer of at least V2_FEATURE_DIM floats (raw,
+              NOT normalized).
+   Returns number of features written (V2_FEATURE_DIM on success).
+   Mirrors scripts/target_features.py:series_to_target_features. */
+int feature_extract_target(const float *x, const float *y, const float *v,
+                           const uint8_t *mask, int n_slots, float *out);
+
+/* Z-score normalize a v2 feature vector in place, using the V2_FEATURE_
+   MEAN/STD baked into model_v2_metadata.h. */
+void feature_normalize_v2(float *x);
+
+/* Quantize a normalized v2 feature vector to int8 using the v2 model's
+   V2_INPUT_SCALE / V2_INPUT_ZP. */
+void feature_quantize_v2(const float *in, int8_t *out, size_t n);
+
 /* Quantize a float feature vector into int8_t using the model's input scale
    and zero_point (input_scale = 0.07973, input_zero_point = 8). */
 void feature_quantize(const float *in, int8_t *out, size_t n);

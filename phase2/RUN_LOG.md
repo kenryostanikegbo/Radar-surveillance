@@ -338,3 +338,126 @@ Dashboard screenshot:
 - 16 tracks visible: humans (green), vehicles (blue), unknowns (gray)
 - Track #138 human (-21.58, 3.06) m, v=1.40 m/s, age=16.8, hits=2
 
+
+### 2026-12-03: v2 per-target classification (mixed scenes)
+
+**Motivation.** The v1 model ran ONE inference per 16-frame window on a
+72-dim feature vector mixing all 3 radar slots, and stamped that single
+scene-level class on every track in the scene. A scene containing a
+human AND a vehicle at the same time could therefore only ever get one
+label. The redesign classifies EACH TRACK independently: the tracker
+stitches detections into persistent objects, each track keeps its own
+16-frame history ring, and one small inference per track produces that
+object's class + confidence. The v1 scene model stays on disk untouched
+(`models/model.keras`, `model_int8.tflite`, `model_data.cc`,
+`model_metadata.h`, `norm_params.npz`) as a rollback path; all v2
+artifacts are versioned with a `_v2` suffix / `V2_` macro prefix.
+
+**Design.**
+
+- Input: 17 per-target statistics computed on ONE object's 16-frame
+  history (means/stds of d, v, x, y; d/v slopes; max|v|; persistence;
+  sign changes; smoothness; x/y extents; distance to origin). d is
+  recomputed from x,y. Missing frames are handled with a presence mask
+  (gaps stay gaps; stats run over present samples only).
+- Architecture: Dense(32) -> Dropout(0.2) -> Dense(16) -> Dense(3
+  softmax), 17-dim input (~1.1k params; INT8 4.9 KB).
+- Firmware: `tracker.c` gained a per-track history ring (16 slots of
+  (frame_idx, x, y, v), write position driven by a monotonic
+  `hist_total` counter); new exported C functions
+  `tracker_export_history`, `feature_extract_target`,
+  `feature_normalize_v2`, `feature_quantize_v2`, `tracker_set_class`.
+  The v1 window/normalize/quantize functions remain compiled and
+  exported.
+- First classification when a track's history spans a full window:
+  hist_count == 16, or age >= (16-1)*50 ms = 0.75 s for gappy tracks
+  (spawn-anchored, so a track born at step 1 qualifies at step 16).
+  Re-classified every frame afterwards (~0.07 ms per inference on PC;
+  3 tracks/frame fits the ESP32-S3 budget).
+
+**Data correction (the important find).** The raw recording contains
+mid-window slot swaps: the object sitting in input slot 0 changes
+between frames, producing >3 m position jumps inside one 16-frame
+series. Measured: 41.5% of human, 92.9% of vehicle and 99.9% of unknown
+windows are fragmented this way. The v1 scene model tolerated this
+because it learned each class's *composite* statistics over all 3
+slots. Per-target training inherited those composites, and the first
+loopback run collapsed on vehicles (7.8% subject accuracy): the
+tracker's 2 m gate correctly splits a swapped series into continuous
+segments, and a clean segment's features look nothing like the
+composite the model was taught. Fix: `scripts/extract_target_samples.py`
+now splits each slot-0 series into MAXIMAL CONTINUOUS SEGMENTS
+(breaking only at >1.5 m jumps; brief dropped frames whose positions
+still connect stay in the segment, exactly like a gappy track) and
+emits each segment >= 3 present frames as its own sample. Result: 8181
+segment samples (human 4058 / vehicle 2907 / unknown 1216; short
+unknown noise blips drop out because a track publishes at 3 hits and is
+never classified before that -- they have no deployed counterpart).
+Training now matches what the tracker actually produces live.
+
+**Also fixed along the way.**
+
+- Ring-buffer corruption: `push_history` positioned writes by the
+  saturating `hist_count`, so after the ring filled every append
+  overwrote slot 0 (a 32-append track exported only 2 entries). The new
+  monotonic `hist_total` drives the write position instead. Found by the
+  mixed-scene test -- exactly the class of bug single-window tests
+  cannot catch.
+- Wire parse offsets: the harnesses read speed/angle/x/y from the wrong
+  byte offsets of the packed `radar_target_t` (v1 harness had the same
+  bug, masked because v1 classified from the window path). Now reads
+  speed @+2, x @+8, y @+10 per `radar_protocol.h`.
+
+**Results.**
+
+Training (`scripts/train_target_mlp.py` on `data/target_features.npz`):
+
+```
+Float test accuracy: 99.6%
+              precision    recall    support
+human           0.998      1.000       812
+vehicle         0.993      1.000       582
+unknown         1.000      0.975       243
+```
+
+INT8 (`scripts/quantize_export_target.py`): 99.6% -- identical to
+float. Input scale=0.045540 zp=20. Noise stress (sigma in normalized
+units): 0.5 -> 87.1%, 1.0 -> 72.0%, 1.5 -> 61.0%, 2.0 -> 53.8%. Lower
+synthetic-noise tolerance than the v1 scene model (99.1% @ sigma=1.0):
+v2 has 17 features instead of 72 with no redundancy, so the boundaries
+are tighter. This is the price of per-target classification; real
+robustness is measured through the full pipeline below.
+
+C <-> Python parity (`tests/cross_check_target_features.py`): 50 random
+series across 4 regimes, raw features max diff 3.81e-06, normalized
+6.87e-05 (both under the 1e-04 bar), 0 INT8 mismatches.
+
+Mixed-scene acceptance (`tests/test_mixed_scene.py`): 10 random
+human+vehicle pairs (>2.5 m apart) fed simultaneously through the C
+tracker in randomized order -- every track classified independently and
+correctly (20/20 streams), with authentic "pending" behavior before a
+track's history matures.
+
+Loopback, full pipeline through the C DLL
+(`tests/loopback_test.py --frames 16000 --shuffle`, 1000 windows,
+tracker reset per window, ghosts included):
+
+```
+subject-track acc: 1217/1224 = 99.4%
+  human    513/513 = 100.0%
+  vehicle  497/499 =  99.6%   (2 -> unknown)
+  unknown  207/212 =  97.6%   (5 -> vehicle)
+ghost-track preds: 1162 (informational)
+16 000 frames, 0 parse failures, 0.07 ms avg per-track inference
+```
+
+Dashboard (`tests/dashboard_server.py`): same v2 per-track pipeline,
+live at http://127.0.0.1:8080. A scene now shows a human AND a vehicle
+at once, each with its own class/confidence/color (green/blue/gray,
+pending dimmed) -- the capability v1 could not provide.
+
+**Artifacts (all new; v1 untouched).**
+`data/target_samples.npz`, `data/target_features.npz`,
+`models/model_v2.keras`, `models/norm_params_v2.npz`,
+`models/model_v2_int8.tflite`, `models/model_v2_data.cc`,
+`models/model_v2_metadata.h`.
